@@ -1,0 +1,1253 @@
+-- DAWNS SQUAD - ANIME RED EDITION
+-- Version: 2.0 Anime Theme
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local camera = workspace.CurrentCamera
+local localPlayer = Players.LocalPlayer
+local mouse = localPlayer:GetMouse()
+
+-- Variables
+local smartAimbotEnabled = false
+local espEnabled = false
+local noclipEnabled = false
+local targetLockEnabled = false
+local scriptActive = true
+local currentIndicator = nil
+local fovCircle = nil
+local aimbotConnection = nil
+local noclipConnection = nil
+local espConnections = {}
+local espLines = {}
+local espTexts = {}
+local isShooting = false
+local currentTab = "Combat"
+local targetPlayerName = ""
+local aimbotFOV = 150
+local tpMenuOpen = false
+
+-- Rainbow ESP (más rápido)
+local rainbowHue = 0
+
+-- Función para destruir el script
+local function destroyScript()
+    scriptActive = false
+    
+    if aimbotConnection then aimbotConnection:Disconnect() end
+    if noclipConnection then noclipConnection:Disconnect() end
+    
+    for _, conn in pairs(espConnections) do
+        if conn then conn:Disconnect() end
+    end
+    espConnections = {}
+    
+    if currentIndicator then currentIndicator:Remove() end
+    if fovCircle then fovCircle:Remove() end
+    
+    for _, line in pairs(espLines) do
+        if line then line:Remove() end
+    end
+    for _, text in pairs(espTexts) do
+        if text then text:Remove() end
+    end
+    espLines = {}
+    espTexts = {}
+    
+    if game.CoreGui:FindFirstChild("DawnsSquadGUI") then
+        game.CoreGui:FindFirstChild("DawnsSquadGUI"):Destroy()
+    end
+    
+    if game.CoreGui:FindFirstChild("DawnsTeleportGUI") then
+        game.CoreGui:FindFirstChild("DawnsTeleportGUI"):Destroy()
+    end
+    
+    print("✅ Dawns Squad removido")
+end
+
+-- Función HSV a RGB para rainbow
+local function HSVtoRGB(h, s, v)
+    local r, g, b
+    local i = math.floor(h * 6)
+    local f = h * 6 - i
+    local p = v * (1 - s)
+    local q = v * (1 - f * s)
+    local t = v * (1 - (1 - f) * s)
+    i = i % 6
+    if i == 0 then r, g, b = v, t, p
+    elseif i == 1 then r, g, b = q, v, p
+    elseif i == 2 then r, g, b = p, v, t
+    elseif i == 3 then r, g, b = p, q, v
+    elseif i == 4 then r, g, b = t, p, v
+    elseif i == 5 then r, g, b = v, p, q
+    end
+    return Color3.new(r, g, b)
+end
+
+-- Función para verificar si puede dañar
+local function canDamagePlayer(player)
+    if not player or player == localPlayer then return false end
+    if not player.Character or not player.Character:FindFirstChild("HumanoidRootPart") then return false end
+    
+    local humanoid = player.Character:FindFirstChild("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return false end
+    
+    if player.Team and localPlayer.Team and player.Team == localPlayer.Team then
+        return false
+    end
+    
+    if player.Character:FindFirstChild("ForceField") then
+        return false
+    end
+    
+    return true
+end
+
+-- Función para encontrar enemigo más cercano a la mira
+local function getClosestEnemyToMouse()
+    local closestPlayer = nil
+    local shortestDistance = aimbotFOV
+    local mousePos = Vector2.new(mouse.X, mouse.Y)
+
+    for _, player in pairs(Players:GetPlayers()) do
+        if canDamagePlayer(player) then
+            if targetLockEnabled and player.Name ~= targetPlayerName then
+                continue
+            end
+            
+            local head = player.Character:FindFirstChild("Head")
+            if head then
+                local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    local screenPos2D = Vector2.new(screenPos.X, screenPos.Y)
+                    local distance = (mousePos - screenPos2D).Magnitude
+                    
+                    if distance < shortestDistance then
+                        shortestDistance = distance
+                        closestPlayer = player
+                    end
+                end
+            end
+        end
+    end
+
+    return closestPlayer
+end
+
+-- Función para apuntar
+local function aimAtPlayer(player)
+    if player and player.Character and player.Character:FindFirstChild("Head") then
+        local targetPosition = player.Character.Head.Position
+        local currentCam = camera.CFrame
+        local targetCam = CFrame.new(camera.CFrame.Position, targetPosition)
+        camera.CFrame = currentCam:Lerp(targetCam, 0.25)
+    end
+end
+
+-- Función para dibujar indicador
+local function drawIndicator(player)
+    if currentIndicator then currentIndicator:Remove() end
+    
+    if player and player.Character and player.Character:FindFirstChild("Head") then
+        local screenPos, onScreen = camera:WorldToViewportPoint(player.Character.Head.Position)
+        if onScreen then
+            currentIndicator = Drawing.new("Circle")
+            currentIndicator.Radius = 25
+            currentIndicator.Position = Vector2.new(screenPos.X, screenPos.Y)
+            currentIndicator.Color = Color3.fromRGB(255, 50, 80)
+            currentIndicator.Thickness = 3
+            currentIndicator.Filled = false
+            currentIndicator.Visible = true
+        end
+    end
+end
+
+-- Función para dibujar FOV circle
+local function updateFOVCircle()
+    if not fovCircle then
+        fovCircle = Drawing.new("Circle")
+        fovCircle.Thickness = 2
+        fovCircle.NumSides = 64
+        fovCircle.Filled = false
+        fovCircle.Transparency = 0.5
+    end
+    
+    if smartAimbotEnabled then
+        fovCircle.Visible = true
+        fovCircle.Color = Color3.fromRGB(255, 50, 80)
+        fovCircle.Radius = aimbotFOV
+        fovCircle.Position = Vector2.new(mouse.X, mouse.Y)
+    else
+        fovCircle.Visible = false
+    end
+end
+
+-- Función para crear ESP con rainbow rápido
+local function createESPForPlayer(player)
+    if not player or player == localPlayer then return end
+    
+    local playerName = player.Name
+    
+    if not espLines[playerName] then
+        espLines[playerName] = Drawing.new("Line")
+        espLines[playerName].Thickness = 2
+        espLines[playerName].Transparency = 1
+    end
+    
+    if not espTexts[playerName] then
+        espTexts[playerName] = Drawing.new("Text")
+        espTexts[playerName].Size = 13
+        espTexts[playerName].Center = true
+        espTexts[playerName].Outline = true
+        espTexts[playerName].Font = 2
+    end
+    
+    local conn = RunService.RenderStepped:Connect(function()
+        if not espEnabled or not scriptActive then
+            if espLines[playerName] then espLines[playerName].Visible = false end
+            if espTexts[playerName] then espTexts[playerName].Visible = false end
+            return
+        end
+        
+        if not player or not player.Parent or not player.Character or not player.Character:FindFirstChild("HumanoidRootPart") then
+            if espLines[playerName] then espLines[playerName].Visible = false end
+            if espTexts[playerName] then espTexts[playerName].Visible = false end
+            return
+        end
+        
+        local hrp = player.Character.HumanoidRootPart
+        local screenPos, onScreen = camera:WorldToViewportPoint(hrp.Position)
+        
+        if onScreen and localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            local distance = math.floor((localPlayer.Character.HumanoidRootPart.Position - hrp.Position).Magnitude)
+            
+            local rainbowColor = HSVtoRGB(rainbowHue, 1, 1)
+            
+            local line = espLines[playerName]
+            if line then
+                line.From = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y)
+                line.To = Vector2.new(screenPos.X, screenPos.Y)
+                line.Color = rainbowColor
+                line.Visible = true
+            end
+            
+            local text = espTexts[playerName]
+            if text then
+                text.Text = player.Name .. " [" .. distance .. "m]"
+                text.Position = Vector2.new(screenPos.X, screenPos.Y - 30)
+                text.Color = rainbowColor
+                text.Visible = true
+            end
+        else
+            if espLines[playerName] then espLines[playerName].Visible = false end
+            if espTexts[playerName] then espTexts[playerName].Visible = false end
+        end
+    end)
+    
+    espConnections[playerName] = conn
+end
+
+-- Función para limpiar ESP
+local function removeESP(playerName)
+    if espConnections[playerName] then
+        espConnections[playerName]:Disconnect()
+        espConnections[playerName] = nil
+    end
+    if espLines[playerName] then
+        espLines[playerName]:Remove()
+        espLines[playerName] = nil
+    end
+    if espTexts[playerName] then
+        espTexts[playerName]:Remove()
+        espTexts[playerName] = nil
+    end
+end
+
+-- Función para actualizar ESP de todos
+local function updateAllESP()
+    for playerName, _ in pairs(espConnections) do
+        removeESP(playerName)
+    end
+    
+    if espEnabled then
+        for _, player in pairs(Players:GetPlayers()) do
+            if player ~= localPlayer then
+                createESPForPlayer(player)
+            end
+        end
+    end
+end
+
+-- Función Noclip
+local function toggleNoclip()
+    if noclipEnabled then
+        noclipConnection = RunService.Stepped:Connect(function()
+            if localPlayer.Character then
+                for _, part in pairs(localPlayer.Character:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = false
+                    end
+                end
+            end
+        end)
+    else
+        if noclipConnection then
+            noclipConnection:Disconnect()
+            noclipConnection = nil
+        end
+        if localPlayer.Character then
+            for _, part in pairs(localPlayer.Character:GetDescendants()) do
+                if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                    part.CanCollide = true
+                end
+            end
+        end
+    end
+end
+
+-- Función para obtener arma
+local function grabTool()
+    local tools = {}
+    
+    for _, obj in pairs(ReplicatedStorage:GetDescendants()) do
+        if obj:IsA("Tool") then
+            table.insert(tools, obj)
+        end
+    end
+    
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("Tool") and obj.Parent ~= localPlayer.Character then
+            table.insert(tools, obj)
+        end
+    end
+    
+    if #tools > 0 then
+        local randomTool = tools[math.random(1, #tools)]
+        local clonedTool = randomTool:Clone()
+        clonedTool.Parent = localPlayer.Character
+        return true
+    end
+    
+    return false
+end
+
+-- Crear partículas anime
+local function createParticles(parent)
+    for i = 1, 3 do
+        local particle = Instance.new("ImageLabel")
+        particle.Size = UDim2.new(0, 8, 0, 8)
+        particle.BackgroundTransparency = 1
+        particle.Image = "rbxassetid://2460649841"
+        particle.ImageColor3 = Color3.fromRGB(255, math.random(50, 100), math.random(50, 100))
+        particle.Position = UDim2.new(math.random(), 0, math.random(), 0)
+        particle.ZIndex = 0
+        particle.Parent = parent
+        
+        spawn(function()
+            while scriptActive and particle.Parent do
+                local endPos = UDim2.new(math.random(), 0, math.random(), 0)
+                particle:TweenPosition(endPos, "InOut", "Sine", math.random(3, 6), true)
+                wait(math.random(3, 6))
+            end
+        end)
+    end
+end
+
+-- Crear GUI Anime Red
+local function createGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "DawnsSquadGUI"
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = game.CoreGui
+    
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, 280, 0, 380)
+    mainFrame.Position = UDim2.new(0.02, 0, 0.25, 0)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    mainFrame.BorderSizePixel = 3
+    mainFrame.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    mainFrame.Active = true
+    mainFrame.Draggable = true
+    mainFrame.Parent = screenGui
+    
+    createParticles(mainFrame)
+    
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 50)
+    header.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    header.BorderSizePixel = 2
+    header.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    header.Parent = mainFrame
+    
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0.7, 0, 0, 25)
+    title.Position = UDim2.new(0, 10, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "⚡ DAWNS SQUAD"
+    title.TextColor3 = Color3.fromRGB(255, 50, 80)
+    title.TextSize = 16
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+    
+    local subtitle = Instance.new("TextLabel")
+    subtitle.Size = UDim2.new(0.7, 0, 0, 15)
+    subtitle.Position = UDim2.new(0, 10, 0, 30)
+    subtitle.BackgroundTransparency = 1
+    title.Text = "⚡ DAWNS SQUAD"
+    subtitle.TextColor3 = Color3.fromRGB(150, 50, 70)
+    subtitle.TextSize = 10
+    subtitle.Font = Enum.Font.Gotham
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Parent = header
+    
+    local minimizeBtn = Instance.new("TextButton")
+    minimizeBtn.Name = "MinimizeBtn"
+    minimizeBtn.Size = UDim2.new(0, 30, 0, 30)
+    minimizeBtn.Position = UDim2.new(1, -68, 0.5, -15)
+    minimizeBtn.BackgroundColor3 = Color3.fromRGB(255, 100, 100)
+    minimizeBtn.BorderSizePixel = 2
+    minimizeBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    minimizeBtn.Text = "−"
+    minimizeBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    minimizeBtn.TextSize = 18
+    minimizeBtn.Font = Enum.Font.GothamBold
+    minimizeBtn.Parent = header
+    
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = "CloseBtn"
+    closeBtn.Size = UDim2.new(0, 30, 0, 30)
+    closeBtn.Position = UDim2.new(1, -33, 0.5, -15)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    closeBtn.BorderSizePixel = 2
+    closeBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    closeBtn.Text = "✕"
+    closeBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    closeBtn.TextSize = 16
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.Parent = header
+    
+    -- Tabs
+    local tabsFrame = Instance.new("Frame")
+    tabsFrame.Size = UDim2.new(1, -10, 0, 35)
+    tabsFrame.Position = UDim2.new(0, 5, 0, 55)
+    tabsFrame.BackgroundTransparency = 1
+    tabsFrame.Parent = mainFrame
+    
+    local function createTab(name, pos)
+        local tab = Instance.new("TextButton")
+        tab.Name = name .. "Tab"
+        tab.Size = UDim2.new(0.33, -3, 1, 0)
+        tab.Position = UDim2.new(pos, 0, 0, 0)
+        tab.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        tab.BorderSizePixel = 2
+        tab.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        tab.Text = name:upper()
+        tab.TextColor3 = Color3.fromRGB(255, 0, 0)
+        tab.TextSize = 11
+        tab.Font = Enum.Font.GothamBold
+        tab.Parent = tabsFrame
+        return tab
+    end
+    
+    local combatTab = createTab("Combat", 0)
+    local utilityTab = createTab("Utility", 0.33)
+    local infoTab = createTab("Info", 0.66)
+    
+    -- Content
+    local contentFrame = Instance.new("ScrollingFrame")
+    contentFrame.Name = "ContentFrame"
+    contentFrame.Size = UDim2.new(1, -10, 1, -100)
+    contentFrame.Position = UDim2.new(0, 5, 0, 95)
+    contentFrame.BackgroundTransparency = 1
+    contentFrame.BorderSizePixel = 0
+    contentFrame.ScrollBarThickness = 4
+    contentFrame.ScrollBarImageColor3 = Color3.fromRGB(255, 0, 0)
+    contentFrame.Parent = mainFrame
+    
+    local contentLayout = Instance.new("UIListLayout")
+    contentLayout.Padding = UDim.new(0, 8)
+    contentLayout.Parent = contentFrame
+    
+    -- Combat Content
+    local combatContent = Instance.new("Frame")
+    combatContent.Name = "CombatContent"
+    combatContent.Size = UDim2.new(1, 0, 0, 0)
+    combatContent.AutomaticSize = Enum.AutomaticSize.Y
+    combatContent.BackgroundTransparency = 1
+    combatContent.Visible = true
+    combatContent.Parent = contentFrame
+    
+    local combatLayout = Instance.new("UIListLayout")
+    combatLayout.Padding = UDim.new(0, 8)
+    combatLayout.Parent = combatContent
+    
+    -- Utility Content
+    local utilityContent = Instance.new("Frame")
+    utilityContent.Name = "UtilityContent"
+    utilityContent.Size = UDim2.new(1, 0, 0, 0)
+    utilityContent.AutomaticSize = Enum.AutomaticSize.Y
+    utilityContent.BackgroundTransparency = 1
+    utilityContent.Visible = false
+    utilityContent.Parent = contentFrame
+    
+    local utilityLayout = Instance.new("UIListLayout")
+    utilityLayout.Padding = UDim.new(0, 8)
+    utilityLayout.Parent = utilityContent
+    
+    -- Info Content
+    local infoContent = Instance.new("Frame")
+    infoContent.Name = "InfoContent"
+    infoContent.Size = UDim2.new(1, -5, 1, -5)
+    infoContent.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    infoContent.BorderSizePixel = 2
+    infoContent.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    infoContent.Visible = false
+    infoContent.Parent = contentFrame
+    
+    local infoText = Instance.new("TextLabel")
+    infoText.Size = UDim2.new(1, -20, 1, -50)
+    infoText.Position = UDim2.new(0, 10, 0, 10)
+    infoText.BackgroundTransparency = 1
+    infoText.Text = [[
+👥 CREADORES:
+• Creador 1
+• Creador 2  
+• Creador 3
+
+📌 VERSION: 2.0 Anime Red
+
+✨ CARACTERÍSTICAS:
+• Smart Aimbot con Target Lock
+• Rainbow ESP rápido
+• Noclip atraviesa paredes
+• Tool Grabber universal
+• FOV ajustable
+• Teleport menu integrado
+
+⚠️ DISCLAIMER:
+Solo para fines educativos.
+© 2024 Dawns Squad Team]]
+    infoText.TextColor3 = Color3.fromRGB(200, 200, 200)
+    infoText.TextSize = 11
+    infoText.Font = Enum.Font.Gotham
+    infoText.TextXAlignment = Enum.TextXAlignment.Left
+    infoText.TextYAlignment = Enum.TextYAlignment.Top
+    infoText.TextWrapped = true
+    infoText.Parent = infoContent
+    
+    local discordBtn = Instance.new("TextButton")
+    discordBtn.Size = UDim2.new(1, -20, 0, 35)
+    discordBtn.Position = UDim2.new(0, 10, 1, -45)
+    discordBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    discordBtn.BorderSizePixel = 2
+    discordBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    discordBtn.Text = "🌐 Unirse al Discord"
+    discordBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    discordBtn.TextSize = 13
+    discordBtn.Font = Enum.Font.GothamBold
+    discordBtn.Parent = infoContent
+    
+    discordBtn.MouseButton1Click:Connect(function()
+        setclipboard("https://discord.gg/dawns-squad")
+        discordBtn.Text = "✅ Link copiado!"
+        wait(2)
+        discordBtn.Text = "🌐 Unirse al Discord"
+        
+        -- Intentar abrir Discord
+        pcall(function()
+            game:GetService("GuiService"):OpenBrowserWindow("https://discord.gg/dawns-squad")
+        end)
+    end)
+    
+    -- Función para crear botón de característica
+    local function createFeatureButton(parent, text, icon)
+        local btn = Instance.new("TextButton")
+        btn.Name = text:gsub(" ", "") .. "Btn"
+        btn.Size = UDim2.new(1, -5, 0, 45)
+        btn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        btn.BorderSizePixel = 2
+        btn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        btn.Text = ""
+        btn.Parent = parent
+        
+        local iconLabel = Instance.new("TextLabel")
+        iconLabel.Size = UDim2.new(0, 35, 1, 0)
+        iconLabel.BackgroundTransparency = 1
+        iconLabel.Text = icon
+        iconLabel.TextColor3 = Color3.fromRGB(255, 50, 80)
+        iconLabel.TextSize = 20
+        iconLabel.Font = Enum.Font.GothamBold
+        iconLabel.Parent = btn
+        
+        local textLabel = Instance.new("TextLabel")
+        textLabel.Size = UDim2.new(1, -85, 1, 0)
+        textLabel.Position = UDim2.new(0, 35, 0, 0)
+        textLabel.BackgroundTransparency = 1
+        textLabel.Text = text
+        textLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+        textLabel.TextSize = 12
+        textLabel.Font = Enum.Font.GothamBold
+        textLabel.TextXAlignment = Enum.TextXAlignment.Left
+        textLabel.Parent = btn
+        
+        local statusLabel = Instance.new("TextLabel")
+        statusLabel.Name = "Status"
+        statusLabel.Size = UDim2.new(0, 40, 0, 20)
+        statusLabel.Position = UDim2.new(1, -45, 0.5, -10)
+        statusLabel.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        statusLabel.BorderSizePixel = 1
+        statusLabel.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        statusLabel.Text = "OFF"
+        statusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+        statusLabel.TextSize = 10
+        statusLabel.Font = Enum.Font.GothamBold
+        statusLabel.Parent = btn
+        
+        return btn, statusLabel
+    end
+    
+    -- Combat features
+    local smartAimBtn, smartAimStatus = createFeatureButton(combatContent, "Smart Aimbot", "🎯")
+    local targetLockBtn, targetLockStatus = createFeatureButton(combatContent, "Target Lock", "🔒")
+    
+    -- Target input
+    local targetInput = Instance.new("TextBox")
+    targetInput.Size = UDim2.new(1, -5, 0, 35)
+    targetInput.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    targetInput.BorderSizePixel = 2
+    targetInput.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    targetInput.PlaceholderText = "Nombre del jugador..."
+    targetInput.Text = ""
+    targetInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+    targetInput.PlaceholderColor3 = Color3.fromRGB(100, 100, 100)
+    targetInput.TextSize = 12
+    targetInput.Font = Enum.Font.Gotham
+    targetInput.Parent = combatContent
+    
+    local fovBtn, fovStatus = createFeatureButton(combatContent, "FOV Circle", "⭕")
+    
+    -- FOV slider
+    local fovFrame = Instance.new("Frame")
+    fovFrame.Size = UDim2.new(1, -5, 0, 40)
+    fovFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    fovFrame.BorderSizePixel = 2
+    fovFrame.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    fovFrame.Parent = combatContent
+    
+    local fovLabel = Instance.new("TextLabel")
+    fovLabel.Size = UDim2.new(1, -10, 0, 15)
+    fovLabel.Position = UDim2.new(0, 5, 0, 2)
+    fovLabel.BackgroundTransparency = 1
+    fovLabel.Text = "FOV: 150"
+    fovLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+    fovLabel.TextSize = 11
+    fovLabel.Font = Enum.Font.GothamBold
+    fovLabel.TextXAlignment = Enum.TextXAlignment.Left
+    fovLabel.Parent = fovFrame
+    
+    local fovSlider = Instance.new("Frame")
+    fovSlider.Size = UDim2.new(1, -10, 0, 8)
+    fovSlider.Position = UDim2.new(0, 5, 0, 20)
+    fovSlider.BackgroundColor3 = Color3.fromRGB(50, 0, 0)
+    fovSlider.BorderSizePixel = 1
+    fovSlider.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    fovSlider.Parent = fovFrame
+    
+    local fovFill = Instance.new("Frame")
+    fovFill.Name = "Fill"
+    fovFill.Size = UDim2.new(0.5, 0, 1, 0)
+    fovFill.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    fovFill.BorderSizePixel = 0
+    fovFill.Parent = fovSlider
+    
+    local fovButton = Instance.new("TextButton")
+    fovButton.Size = UDim2.new(1, 0, 1, 0)
+    fovButton.BackgroundTransparency = 1
+    fovButton.Text = ""
+    fovButton.Parent = fovSlider
+    
+    local espBtn, espStatus = createFeatureButton(combatContent, "Rainbow ESP", "👁️")
+    local toolGrabBtn = createFeatureButton(combatContent, "Tool Grabber", "🔫")
+    
+    -- Utility features
+    local noclipBtn, noclipStatus = createFeatureButton(utilityContent, "Noclip", "👻")
+    local tpMenuBtn = createFeatureButton(utilityContent, "Teleport Menu", "📍")
+    
+    return screenGui, mainFrame, minimizeBtn, closeBtn, combatTab, utilityTab, infoTab,
+           combatContent, utilityContent, infoContent, contentFrame,
+           smartAimBtn, smartAimStatus, targetLockBtn, targetLockStatus, targetInput,
+           fovBtn, fovStatus, fovButton, fovFill, fovLabel,
+           espBtn, espStatus, noclipBtn, noclipStatus, toolGrabBtn, tpMenuBtn
+end
+
+local gui, mainFrame, minimizeBtn, closeBtn, combatTab, utilityTab, infoTab,
+      combatContent, utilityContent, infoContent, contentFrame,
+      smartAimBtn, smartAimStatus, targetLockBtn, targetLockStatus, targetInput,
+      fovBtn, fovStatus, fovButton, fovFill, fovLabel,
+      espBtn, espStatus, noclipBtn, noclipStatus, toolGrabBtn, tpMenuBtn = createGUI()
+
+-- Crear Teleport Menu
+local function createTPMenu()
+    local tpGui = Instance.new("ScreenGui")
+    tpGui.Name = "DawnsTeleportGUI"
+    tpGui.ResetOnSpawn = false
+    tpGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    tpGui.Parent = game.CoreGui
+    
+    local tpFrame = Instance.new("Frame")
+    tpFrame.Size = UDim2.new(0, 300, 0, 400)
+    tpFrame.Position = UDim2.new(0.35, 0, 0.5, -200)
+    tpFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    tpFrame.BorderSizePixel = 3
+    tpFrame.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    tpFrame.Active = true
+    tpFrame.Draggable = true
+    tpFrame.Visible = false
+    tpFrame.Parent = tpGui
+    
+    createParticles(tpFrame)
+    
+    local tpHeader = Instance.new("Frame")
+    tpHeader.Size = UDim2.new(1, 0, 0, 40)
+    tpHeader.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    tpHeader.BorderSizePixel = 2
+    tpHeader.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    tpHeader.Parent = tpFrame
+    
+    local tpTitle = Instance.new("TextLabel")
+    tpTitle.Size = UDim2.new(1, -50, 1, 0)
+    tpTitle.BackgroundTransparency = 1
+    tpTitle.Text = "📍 TELEPORT"
+    tpTitle.TextColor3 = Color3.fromRGB(255, 50, 80)
+    tpTitle.TextSize = 16
+    tpTitle.Font = Enum.Font.GothamBold
+    tpTitle.Parent = tpHeader
+    
+    local tpCloseBtn = Instance.new("TextButton")
+    tpCloseBtn.Size = UDim2.new(0, 35, 0, 30)
+    tpCloseBtn.Position = UDim2.new(1, -40, 0, 5)
+    tpCloseBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    tpCloseBtn.BorderSizePixel = 2
+    tpCloseBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    tpCloseBtn.Text = "X"
+    tpCloseBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    tpCloseBtn.TextSize = 14
+    tpCloseBtn.Font = Enum.Font.GothamBold
+    tpCloseBtn.Parent = tpHeader
+    
+    local coordPanel = Instance.new("Frame")
+    coordPanel.Size = UDim2.new(1, -10, 0, 45)
+    coordPanel.Position = UDim2.new(0, 5, 0, 45)
+    coordPanel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    coordPanel.BorderSizePixel = 2
+    coordPanel.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    coordPanel.Parent = tpFrame
+    
+    local coordLabel = Instance.new("TextLabel")
+    coordLabel.Name = "CoordLabel"
+    coordLabel.Size = UDim2.new(1, -10, 1, -5)
+    coordLabel.Position = UDim2.new(0, 5, 0, 2)
+    coordLabel.BackgroundTransparency = 1
+    coordLabel.Text = "Posición: X: 0 | Y: 0 | Z: 0"
+    coordLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    coordLabel.TextSize = 11
+    coordLabel.Font = Enum.Font.Code
+    coordLabel.Parent = coordPanel
+    
+    -- Tabs
+    local tpTabContainer = Instance.new("Frame")
+    tpTabContainer.Size = UDim2.new(1, -10, 0, 30)
+    tpTabContainer.Position = UDim2.new(0, 5, 0, 95)
+    tpTabContainer.BackgroundTransparency = 1
+    tpTabContainer.Parent = tpFrame
+    
+    local coordsTabBtn = Instance.new("TextButton")
+    coordsTabBtn.Size = UDim2.new(0.5, -2, 1, 0)
+    coordsTabBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    coordsTabBtn.BorderSizePixel = 2
+    coordsTabBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    coordsTabBtn.Text = "COORDS"
+    coordsTabBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    coordsTabBtn.TextSize = 12
+    coordsTabBtn.Font = Enum.Font.GothamBold
+    coordsTabBtn.Parent = tpTabContainer
+    
+    local playersTabBtn = Instance.new("TextButton")
+    playersTabBtn.Size = UDim2.new(0.5, -2, 1, 0)
+    playersTabBtn.Position = UDim2.new(0.5, 2, 0, 0)
+    playersTabBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    playersTabBtn.BorderSizePixel = 2
+    playersTabBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    playersTabBtn.Text = "PLAYERS"
+    playersTabBtn.TextColor3 = Color3.fromRGB(255, 0, 0)
+    playersTabBtn.TextSize = 12
+    playersTabBtn.Font = Enum.Font.GothamBold
+    playersTabBtn.Parent = tpTabContainer
+    
+    -- Coords content
+    local coordsContent = Instance.new("Frame")
+    coordsContent.Size = UDim2.new(1, -10, 1, -135)
+    coordsContent.Position = UDim2.new(0, 5, 0, 130)
+    coordsContent.BackgroundTransparency = 1
+    coordsContent.Visible = true
+    coordsContent.Parent = tpFrame
+    
+    local function createInput(parent, label, yPos)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, 15)
+        lbl.Position = UDim2.new(0, 0, 0, yPos)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = label
+        lbl.TextColor3 = Color3.fromRGB(255, 100, 100)
+        lbl.TextSize = 11
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = parent
+        
+        local input = Instance.new("TextBox")
+        input.Size = UDim2.new(1, 0, 0, 30)
+        input.Position = UDim2.new(0, 0, 0, yPos + 18)
+        input.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        input.BorderSizePixel = 2
+        input.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        input.Text = ""
+        input.PlaceholderText = "0"
+        input.TextColor3 = Color3.fromRGB(255, 255, 255)
+        input.PlaceholderColor3 = Color3.fromRGB(100, 100, 100)
+        input.TextSize = 12
+        input.Font = Enum.Font.Code
+        input.Parent = parent
+        
+        return input
+    end
+    
+    local xInput = createInput(coordsContent, "X:", 0)
+    local yInput = createInput(coordsContent, "Y:", 55)
+    local zInput = createInput(coordsContent, "Z:", 110)
+    
+    local tpCoordsBtn = Instance.new("TextButton")
+    tpCoordsBtn.Size = UDim2.new(1, 0, 0, 40)
+    tpCoordsBtn.Position = UDim2.new(0, 0, 0, 170)
+    tpCoordsBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+    tpCoordsBtn.BorderSizePixel = 2
+    tpCoordsBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+    tpCoordsBtn.Text = "TELEPORTAR"
+    tpCoordsBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+    tpCoordsBtn.TextSize = 14
+    tpCoordsBtn.Font = Enum.Font.GothamBold
+    tpCoordsBtn.Parent = coordsContent
+    
+    -- Players content
+    local playersContent = Instance.new("ScrollingFrame")
+    playersContent.Size = UDim2.new(1, -10, 1, -135)
+    playersContent.Position = UDim2.new(0, 5, 0, 130)
+    playersContent.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    playersContent.BorderSizePixel = 2
+    playersContent.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    playersContent.ScrollBarThickness = 4
+    playersContent.ScrollBarImageColor3 = Color3.fromRGB(255, 0, 0)
+    playersContent.Visible = false
+    playersContent.Parent = tpFrame
+    
+    local playersLayout = Instance.new("UIListLayout")
+    playersLayout.Padding = UDim.new(0, 5)
+    playersLayout.Parent = playersContent
+    
+    -- Funciones TP
+    local function teleportTo(x, y, z)
+        if localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            localPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(x, y, z)
+        end
+    end
+    
+    local function updatePlayerList()
+        for _, child in pairs(playersContent:GetChildren()) do
+            if child:IsA("Frame") then child:Destroy() end
+        end
+        
+        for _, player in pairs(Players:GetPlayers()) do
+            if player ~= localPlayer then
+                local playerFrame = Instance.new("Frame")
+                playerFrame.Size = UDim2.new(1, -5, 0, 70)
+                playerFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+                playerFrame.BorderSizePixel = 2
+                playerFrame.BorderColor3 = Color3.fromRGB(255, 0, 0)
+                playerFrame.Parent = playersContent
+                
+                local playerName = Instance.new("TextLabel")
+                playerName.Size = UDim2.new(1, -10, 0, 18)
+                playerName.Position = UDim2.new(0, 5, 0, 5)
+                playerName.BackgroundTransparency = 1
+                playerName.Text = player.Name
+                playerName.TextColor3 = Color3.fromRGB(255, 255, 255)
+                playerName.TextSize = 11
+                playerName.Font = Enum.Font.GothamBold
+                playerName.TextXAlignment = Enum.TextXAlignment.Left
+                playerName.Parent = playerFrame
+                
+                local playerCoords = Instance.new("TextLabel")
+                playerCoords.Size = UDim2.new(1, -10, 0, 12)
+                playerCoords.Position = UDim2.new(0, 5, 0, 23)
+                playerCoords.BackgroundTransparency = 1
+                playerCoords.TextColor3 = Color3.fromRGB(150, 150, 150)
+                playerCoords.TextSize = 9
+                playerCoords.Font = Enum.Font.Code
+                playerCoords.TextXAlignment = Enum.TextXAlignment.Left
+                playerCoords.Parent = playerFrame
+                
+                if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+                    local pos = player.Character.HumanoidRootPart.Position
+                    playerCoords.Text = string.format("X: %.0f | Y: %.0f | Z: %.0f", pos.X, pos.Y, pos.Z)
+                else
+                    playerCoords.Text = "No disponible"
+                end
+                
+                local tpBtn = Instance.new("TextButton")
+                tpBtn.Size = UDim2.new(1, -10, 0, 28)
+                tpBtn.Position = UDim2.new(0, 5, 0, 37)
+                tpBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+                tpBtn.BorderSizePixel = 2
+                tpBtn.BorderColor3 = Color3.fromRGB(150, 0, 0)
+                tpBtn.Text = "Teleportar"
+                tpBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+                tpBtn.TextSize = 11
+                tpBtn.Font = Enum.Font.GothamBold
+                tpBtn.Parent = playerFrame
+                
+                tpBtn.MouseButton1Click:Connect(function()
+                    if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+                        local pos = player.Character.HumanoidRootPart.Position
+                        teleportTo(pos.X, pos.Y, pos.Z)
+                    end
+                end)
+            end
+        end
+        
+        playersContent.CanvasSize = UDim2.new(0, 0, 0, playersLayout.AbsoluteContentSize.Y + 5)
+    end
+    
+    -- Eventos
+    tpCloseBtn.MouseButton1Click:Connect(function()
+        tpFrame.Visible = false
+        tpMenuOpen = false
+    end)
+    
+    coordsTabBtn.MouseButton1Click:Connect(function()
+        coordsTabBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+        coordsTabBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+        playersTabBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        playersTabBtn.TextColor3 = Color3.fromRGB(255, 0, 0)
+        coordsContent.Visible = true
+        playersContent.Visible = false
+    end)
+    
+    playersTabBtn.MouseButton1Click:Connect(function()
+        playersTabBtn.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+        playersTabBtn.TextColor3 = Color3.fromRGB(0, 0, 0)
+        coordsTabBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+        coordsTabBtn.TextColor3 = Color3.fromRGB(255, 0, 0)
+        coordsContent.Visible = false
+        playersContent.Visible = true
+        updatePlayerList()
+    end)
+    
+    tpCoordsBtn.MouseButton1Click:Connect(function()
+        local x = tonumber(xInput.Text)
+        local y = tonumber(yInput.Text)
+        local z = tonumber(zInput.Text)
+        
+        if x and y and z then
+            teleportTo(x, y, z)
+            tpCoordsBtn.Text = "✅ TELEPORTADO!"
+            wait(1)
+            tpCoordsBtn.Text = "TELEPORTAR"
+        else
+            tpCoordsBtn.Text = "❌ ERROR"
+            wait(1)
+            tpCoordsBtn.Text = "TELEPORTAR"
+        end
+    end)
+    
+    -- Actualizar coordenadas
+    RunService.RenderStepped:Connect(function()
+        if localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            local pos = localPlayer.Character.HumanoidRootPart.Position
+            coordLabel.Text = string.format("Posición: X: %.0f | Y: %.0f | Z: %.0f", pos.X, pos.Y, pos.Z)
+        end
+    end)
+    
+    return tpFrame, tpGui
+end
+
+local tpFrame, tpGui = createTPMenu()
+
+-- Función para cambiar de tab
+local function switchTab(tabName)
+    currentTab = tabName
+    
+    combatContent.Visible = (tabName == "Combat")
+    utilityContent.Visible = (tabName == "Utility")
+    infoContent.Visible = (tabName == "Info")
+    
+    combatTab.BackgroundColor3 = (tabName == "Combat") and Color3.fromRGB(255, 0, 0) or Color3.fromRGB(0, 0, 0)
+    combatTab.TextColor3 = (tabName == "Combat") and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(255, 0, 0)
+    
+    utilityTab.BackgroundColor3 = (tabName == "Utility") and Color3.fromRGB(255, 0, 0) or Color3.fromRGB(0, 0, 0)
+    utilityTab.TextColor3 = (tabName == "Utility") and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(255, 0, 0)
+    
+    infoTab.BackgroundColor3 = (tabName == "Info") and Color3.fromRGB(255, 0, 0) or Color3.fromRGB(0, 0, 0)
+    infoTab.TextColor3 = (tabName == "Info") and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(255, 0, 0)
+    
+    contentFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+    if tabName == "Combat" then
+        contentFrame.CanvasSize = UDim2.new(0, 0, 0, 450)
+    elseif tabName == "Utility" then
+        contentFrame.CanvasSize = UDim2.new(0, 0, 0, 200)
+    end
+end
+
+-- Conectar tabs
+combatTab.MouseButton1Click:Connect(function()
+    switchTab("Combat")
+end)
+
+utilityTab.MouseButton1Click:Connect(function()
+    switchTab("Utility")
+end)
+
+infoTab.MouseButton1Click:Connect(function()
+    switchTab("Info")
+end)
+
+-- Minimizar
+local isMinimized = false
+minimizeBtn.MouseButton1Click:Connect(function()
+    isMinimized = not isMinimized
+    contentFrame.Visible = not isMinimized
+    
+    if isMinimized then
+        mainFrame:TweenSize(UDim2.new(0, 280, 0, 50), "Out", "Quad", 0.3, true)
+        minimizeBtn.Text = "+"
+    else
+        mainFrame:TweenSize(UDim2.new(0, 280, 0, 380), "Out", "Quad", 0.3, true)
+        minimizeBtn.Text = "−"
+    end
+end)
+
+-- Cerrar
+closeBtn.MouseButton1Click:Connect(function()
+    destroyScript()
+end)
+
+-- Smart Aimbot
+smartAimBtn.MouseButton1Click:Connect(function()
+    smartAimbotEnabled = not smartAimbotEnabled
+    
+    if smartAimbotEnabled then
+        smartAimStatus.Text = "ON"
+        smartAimStatus.TextColor3 = Color3.fromRGB(100, 255, 100)
+        smartAimStatus.BackgroundColor3 = Color3.fromRGB(0, 60, 0)
+        smartAimBtn.BorderColor3 = Color3.fromRGB(100, 255, 100)
+    else
+        smartAimStatus.Text = "OFF"
+        smartAimStatus.TextColor3 = Color3.fromRGB(255, 100, 100)
+        smartAimStatus.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        smartAimBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    end
+end)
+
+-- Target Lock
+targetLockBtn.MouseButton1Click:Connect(function()
+    targetLockEnabled = not targetLockEnabled
+    
+    if targetLockEnabled then
+        targetPlayerName = targetInput.Text
+        targetLockStatus.Text = "ON"
+        targetLockStatus.TextColor3 = Color3.fromRGB(100, 255, 100)
+        targetLockStatus.BackgroundColor3 = Color3.fromRGB(0, 60, 0)
+        targetLockBtn.BorderColor3 = Color3.fromRGB(100, 255, 100)
+    else
+        targetLockStatus.Text = "OFF"
+        targetLockStatus.TextColor3 = Color3.fromRGB(255, 100, 100)
+        targetLockStatus.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        targetLockBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+    end
+end)
+
+-- FOV Circle
+local fovVisible = false
+fovBtn.MouseButton1Click:Connect(function()
+    fovVisible = not fovVisible
+    
+    if fovVisible then
+        fovStatus.Text = "ON"
+        fovStatus.TextColor3 = Color3.fromRGB(100, 255, 100)
+        fovStatus.BackgroundColor3 = Color3.fromRGB(0, 60, 0)
+        fovBtn.BorderColor3 = Color3.fromRGB(100, 255, 100)
+    else
+        fovStatus.Text = "OFF"
+        fovStatus.TextColor3 = Color3.fromRGB(255, 100, 100)
+        fovStatus.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        fovBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        if fovCircle then fovCircle.Visible = false end
+    end
+end)
+
+-- FOV Slider
+fovButton.MouseButton1Down:Connect(function()
+    local connection
+    connection = mouse.Move:Connect(function()
+        local relativeX = mouse.X - fovButton.AbsolutePosition.X
+        local percentage = math.clamp(relativeX / fovButton.AbsoluteSize.X, 0, 1)
+        
+        aimbotFOV = math.floor(50 + (percentage * 250))
+        fovFill.Size = UDim2.new(percentage, 0, 1, 0)
+        fovLabel.Text = "FOV: " .. aimbotFOV
+    end)
+    
+    local release
+    release = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            connection:Disconnect()
+            release:Disconnect()
+        end
+    end)
+end)
+
+-- ESP
+espBtn.MouseButton1Click:Connect(function()
+    espEnabled = not espEnabled
+    
+    if espEnabled then
+        espStatus.Text = "ON"
+        espStatus.TextColor3 = Color3.fromRGB(100, 255, 100)
+        espStatus.BackgroundColor3 = Color3.fromRGB(0, 60, 0)
+        espBtn.BorderColor3 = Color3.fromRGB(100, 255, 100)
+        updateAllESP()
+    else
+        espStatus.Text = "OFF"
+        espStatus.TextColor3 = Color3.fromRGB(255, 100, 100)
+        espStatus.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        espBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        updateAllESP()
+    end
+end)
+
+-- Noclip
+noclipBtn.MouseButton1Click:Connect(function()
+    noclipEnabled = not noclipEnabled
+    
+    if noclipEnabled then
+        noclipStatus.Text = "ON"
+        noclipStatus.TextColor3 = Color3.fromRGB(100, 255, 100)
+        noclipStatus.BackgroundColor3 = Color3.fromRGB(0, 60, 0)
+        noclipBtn.BorderColor3 = Color3.fromRGB(100, 255, 100)
+        toggleNoclip()
+    else
+        noclipStatus.Text = "OFF"
+        noclipStatus.TextColor3 = Color3.fromRGB(255, 100, 100)
+        noclipStatus.BackgroundColor3 = Color3.fromRGB(60, 0, 0)
+        noclipBtn.BorderColor3 = Color3.fromRGB(255, 0, 0)
+        toggleNoclip()
+    end
+end)
+
+-- Tool Grabber
+toolGrabBtn.MouseButton1Click:Connect(function()
+    grabTool()
+end)
+
+-- TP Menu
+tpMenuBtn.MouseButton1Click:Connect(function()
+    tpMenuOpen = not tpMenuOpen
+    tpFrame.Visible = tpMenuOpen
+end)
+
+-- Detectar disparo
+mouse.Button1Down:Connect(function()
+    isShooting = true
+end)
+
+mouse.Button1Up:Connect(function()
+    isShooting = false
+end)
+
+-- Loop principal
+aimbotConnection = RunService.RenderStepped:Connect(function()
+    if not scriptActive then return end
+    
+    rainbowHue = (rainbowHue + 0.005) % 1
+    
+    if smartAimbotEnabled and isShooting then
+        local targetPlayer = getClosestEnemyToMouse()
+        if targetPlayer then
+            aimAtPlayer(targetPlayer)
+            drawIndicator(targetPlayer)
+        else
+            if currentIndicator then
+                currentIndicator:Remove()
+                currentIndicator = nil
+            end
+        end
+    else
+        if currentIndicator then
+            currentIndicator:Remove()
+            currentIndicator = nil
+        end
+    end
+    
+    if fovVisible then
+        updateFOVCircle()
+    end
+end)
+
+-- Detectar jugadores
+Players.PlayerAdded:Connect(function(player)
+    wait(1)
+    if espEnabled then
+        createESPForPlayer(player)
+    end
+    
+    player.CharacterAdded:Connect(function()
+        wait(0.5)
+        if espEnabled then
+            createESPForPlayer(player)
+        end
+    end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    removeESP(player.Name)
+end)
+
+for _, player in pairs(Players:GetPlayers()) do
+    if player ~= localPlayer then
+        player.CharacterAdded:Connect(function()
+            wait(0.5)
+            if espEnabled then
+                createESPForPlayer(player)
+            end
+        end)
+    end
+end
+
+-- Animación de entrada
+mainFrame.Position = UDim2.new(0.02, 0, 1.5, 0)
+mainFrame:TweenPosition(UDim2.new(0.02, 0, 0.25, 0), "Out", "Back", 0.8, true)
+
+print("═══════════════════════════════════")
+print("⚡ DAWNS SQUAD - ANIME RED EDITION")
+print("═══════════════════════════════════")
+print("🎨 Tema: Anime Rojo con partículas")
+print("📏 Tamaño: Compacto 280x380px")
+print("✨ Rainbow ESP: Cambio rápido")
+print("🎯 Target Lock: Lock a jugador específico")
+print("⭕ FOV: Ajustable 50-300")
+print("📍 Teleport Menu integrado")
+print("© 2024 Dawns Squad Team")
+print("═══════════════════════════════════")
